@@ -572,6 +572,9 @@ class Prime1Bot:
         if not target:
             target = self.random_nick(channel, exclude=nick)
             self.send_action(channel, f"slaps {nick} around a bit with a large trout, courtesy of {target}")
+        elif target.lower() == "random":
+            target = self.random_nick(channel, exclude=nick)
+            self.send_action(channel, f"slaps {target} around a bit with a large trout")
         else:
             self.send_action(channel, f"slaps {target} around a bit with a large trout")
 
@@ -855,7 +858,7 @@ class Prime1Bot:
             "!chuck, !bofh, !confucius, !dumblaws, !emo, !drunkbot, !weed, !condom, "
             "!roulette, !rd20, !search <term>, !timebomb <nick>, !cutwire <color>, "
             "!rcupcake, !cupcake <nick>, !pickpocket <nick>, !rpickpocket, !yomama <nick>, !ryomama, "
-            "!fatality <nick>, !rfatality, !tests, .yt <search>, .gpt <question>, !wine [nick], !slap [nick]"
+            "!fatality <nick>, !rfatality, !tests, .yt <search>, .gpt <question>, !wine [nick], !slap [nick/random]"
         )
         self.send_notice(nick, f"Prime1's commands: {commands}")
         self.send_notice(nick, "Keyword triggers: prime1, hey right nut, hey left nut, stupid bot, stfu, who's your daddy, slap, and more. Just talk, I'm listening.")
