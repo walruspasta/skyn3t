@@ -100,6 +100,42 @@ def save_counters(counters_dict):
 
 counters = load_counters()
 
+# ============================================================
+# .TELL — PERSISTENT MESSAGE QUEUE
+# ============================================================
+
+TELL_FILE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "tells.json")
+TELL_MAX_PER_NICK = 10     # pending messages per recipient
+TELL_MAX_LEN = 350         # characters kept per message
+_NICK_RE = re.compile(r"[A-Za-z\[\]\\`_^{|}][A-Za-z0-9\[\]\\`_^{|}-]{0,29}")
+_tell_lock = threading.Lock()
+
+def load_tells():
+    if os.path.exists(TELL_FILE):
+        try:
+            with open(TELL_FILE) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            logging.exception(f"Could not read {TELL_FILE}; starting with no tells")
+    return {}
+
+def save_tells(tells_dict):
+    """Write tells to disk atomically. Must be called with _tell_lock held."""
+    tmp = TELL_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(tells_dict, f, indent=2)
+    os.replace(tmp, TELL_FILE)
+
+def time_ago(ts):
+    secs = int(time.time() - ts)
+    if secs < 60:
+        return "just now"
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if secs >= size:
+            return f"{secs // size}{unit} ago"
+
+tells = load_tells()
+
 from data.content import *
 
 # ============================================================
@@ -862,7 +898,7 @@ class Prime1Bot:
             "!chuck, !bofh, !confucius, !dumblaws, !emo, !drunkbot, !weed, !condom, "
             "!roulette, !rd20, !search <term>, !timebomb <nick>, !cutwire <color>, "
             "!rcupcake, !cupcake <nick>, !pickpocket <nick>, !rpickpocket, !yomama <nick>, !ryomama, "
-            "!fatality <nick>, !rfatality, !tests, .yt <search>, .gpt <question>, !wine [nick], !slap [nick/random], !frog [nick]"
+            "!fatality <nick>, !rfatality, !tests, .yt <search>, .gpt <question>, .tell <nick> <message>, !wine [nick], !slap [nick/random], !frog [nick]"
         )
         # IRC lines max 512 bytes incl. prefix - send in chunks
         line = "Prime1's commands:"
@@ -892,6 +928,49 @@ class Prime1Bot:
         except Exception as e:
             self.logger.error(f"Reload failed: {e}")
             self.send_msg(channel, f"Reload failed: {e}")
+
+    def handle_tell(self, channel, nick, args):
+        """.tell <nick> <message> — deliver next time <nick> speaks."""
+        parts = args.split(None, 1)
+        if len(parts) < 2 or not parts[1].strip():
+            self.send_notice(nick, "Usage: .tell <nick> <message>")
+            return
+        target = parts[0].rstrip(":,")
+        text = parts[1].strip()[:TELL_MAX_LEN]
+        target_lower = target.lower()
+
+        if not _NICK_RE.fullmatch(target):
+            self.send_notice(nick, f"'{target}' isn't a valid nick.")
+            return
+        if target_lower == nick.lower():
+            self.send_msg(channel, f"{nick}: Talk to yourself on your own time.")
+            return
+        if target_lower == self.config["nick"].lower():
+            self.send_msg(channel, f"{nick}: I heard you the first time.")
+            return
+
+        with _tell_lock:
+            queue = tells.setdefault(target_lower, [])
+            if len(queue) >= TELL_MAX_PER_NICK:
+                self.send_notice(nick, f"{target} already has {TELL_MAX_PER_NICK} messages waiting.")
+                return
+            queue.append({"from": nick, "msg": text, "ts": time.time(), "channel": channel})
+            save_tells(tells)
+
+        self.send_msg(channel, f"{nick}: I'll tell {target} next time they talk.")
+
+    def deliver_tells(self, channel, nick):
+        """Send any queued .tell messages for nick into the channel they just spoke in."""
+        nick_lower = nick.lower()
+        if nick_lower not in tells:
+            return
+        with _tell_lock:
+            pending = tells.pop(nick_lower, [])
+            if not pending:
+                return
+            save_tells(tells)
+        for t in pending:
+            self.send_msg(channel, f"{nick}: {t['from']} said ({time_ago(t['ts'])}): {t['msg']}")
 
     # ----------------------------------------------------------
     # COMMAND DISPATCH
@@ -937,6 +1016,7 @@ class Prime1Bot:
         "!prime":        (None,              "special"),
         ".yt":           (handle_yt,         "args"),
         ".gpt":          (handle_gpt,        "args"),
+        ".tell":         (handle_tell,       "args"),
         "!wine":         (handle_wine,        "args"),
     }
 
@@ -978,6 +1058,8 @@ class Prime1Bot:
             return  # ignore PMs for now
         if nick.lower() == self.config["nick"].lower():
             return
+
+        self.deliver_tells(channel, nick)
 
         msg = message.strip()
 
