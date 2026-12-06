@@ -136,6 +136,59 @@ def time_ago(ts):
 
 tells = load_tells()
 
+# ============================================================
+# .IN — PERSISTENT REMINDERS
+# ============================================================
+
+REMIND_FILE = os.path.join(os.environ.get("STATE_DIRECTORY", "."), "reminders.json")
+REMIND_MAX_PER_NICK = 20
+REMIND_MIN_SECS = 10
+REMIND_MAX_SECS = 366 * 86400
+REMIND_MAX_LEN = 350
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_DURATION_TOKEN_RE = re.compile(r"(?:\d+[smhdw])+", re.I)
+_DURATION_PART_RE = re.compile(r"(\d+)([smhdw])", re.I)
+_remind_lock = threading.Lock()
+
+def load_reminders():
+    if os.path.exists(REMIND_FILE):
+        try:
+            with open(REMIND_FILE) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            logging.exception(f"Could not read {REMIND_FILE}; starting with no reminders")
+    return []
+
+def save_reminders(reminder_list):
+    """Write reminders to disk atomically. Must be called with _remind_lock held."""
+    tmp = REMIND_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(reminder_list, f, indent=2)
+    os.replace(tmp, REMIND_FILE)
+
+def parse_duration(words):
+    """Consume leading duration tokens ('5m', '1h30m', '2d 4h'). Returns (seconds, words_used)."""
+    total, used = 0, 0
+    for w in words:
+        if not _DURATION_TOKEN_RE.fullmatch(w):
+            break
+        total += sum(int(n) * _DURATION_UNITS[u.lower()] for n, u in _DURATION_PART_RE.findall(w))
+        used += 1
+    return total, used
+
+def format_duration(secs):
+    secs = int(round(secs))
+    if secs < 60:
+        return f"{secs}s"
+    parts = []
+    for unit, size in (("w", 604800), ("d", 86400), ("h", 3600), ("m", 60)):
+        if secs >= size:
+            parts.append(f"{secs // size}{unit}")
+            secs %= size
+    return " ".join(parts[:2])
+
+reminders = load_reminders()
+
 from data.content import *
 
 # ============================================================
@@ -175,6 +228,9 @@ class Prime1Bot:
 
         # Active timebombs: channel -> {target, wire, thread, defused}
         self._timebombs = {}
+
+        # Reminder scheduler (.in)
+        threading.Thread(target=self._reminder_loop, daemon=True).start()
 
     # ----------------------------------------------------------
     # CONNECTION & LOOP
@@ -898,7 +954,7 @@ class Prime1Bot:
             "!chuck, !bofh, !confucius, !dumblaws, !emo, !drunkbot, !weed, !condom, "
             "!roulette, !rd20, !search <term>, !timebomb <nick>, !cutwire <color>, "
             "!rcupcake, !cupcake <nick>, !pickpocket <nick>, !rpickpocket, !yomama <nick>, !ryomama, "
-            "!fatality <nick>, !rfatality, !tests, .yt <search>, .gpt <question>, .tell <nick> <message>, !wine [nick], !slap [nick/random], !frog [nick]"
+            "!fatality <nick>, !rfatality, !tests, .yt <search>, .gpt <question>, .tell <nick> <message>, .in <time> <message>, !wine [nick], !slap [nick/random], !frog [nick]"
         )
         # IRC lines max 512 bytes incl. prefix - send in chunks
         line = "Prime1's commands:"
@@ -972,6 +1028,90 @@ class Prime1Bot:
         for t in pending:
             self.send_msg(channel, f"{nick}: {t['from']} said ({time_ago(t['ts'])}): {t['msg']}")
 
+    def handle_in(self, channel, nick, args):
+        """.in <duration> <message> | .in list | .in cancel <id>"""
+        usage = "Usage: .in <time> <message> (e.g. .in 5m check the oven, .in 1h30m call Bob, .in 2d renew it) | .in list | .in cancel <id>"
+        words = args.split()
+        if not words:
+            self.send_notice(nick, usage)
+            return
+
+        sub = words[0].lower()
+        if sub == "list":
+            with _remind_lock:
+                mine = [r for r in reminders
+                        if r["nick"].lower() == nick.lower() and r["network"] == self.config["server"]]
+            if not mine:
+                self.send_notice(nick, "You have no reminders pending.")
+                return
+            now = time.time()
+            for r in sorted(mine, key=lambda r: r["due"]):
+                self.send_notice(nick, f"#{r['id']} in {format_duration(max(0, r['due'] - now))} "
+                                       f"({r['channel']}): {r['msg']}")
+            return
+
+        if sub == "cancel":
+            if len(words) < 2 or not words[1].lstrip("#").isdigit():
+                self.send_notice(nick, "Usage: .in cancel <id> (see .in list)")
+                return
+            rid = int(words[1].lstrip("#"))
+            with _remind_lock:
+                match = [r for r in reminders if r["id"] == rid and r["nick"].lower() == nick.lower()]
+                if match:
+                    reminders.remove(match[0])
+                    save_reminders(reminders)
+            self.send_notice(nick, f"Reminder #{rid} cancelled." if match else f"No reminder #{rid} of yours.")
+            return
+
+        secs, used = parse_duration(words)
+        text = " ".join(words[used:]).strip()[:REMIND_MAX_LEN]
+        if used == 0 or not text:
+            self.send_notice(nick, usage)
+            return
+        if secs < REMIND_MIN_SECS:
+            self.send_msg(channel, f"{nick}: Just remember it yourself.")
+            return
+        if secs > REMIND_MAX_SECS:
+            self.send_msg(channel, f"{nick}: I'm not waiting more than a year for you.")
+            return
+
+        due = time.time() + secs
+        with _remind_lock:
+            mine = sum(1 for r in reminders if r["nick"].lower() == nick.lower())
+            if mine >= REMIND_MAX_PER_NICK:
+                self.send_notice(nick, f"You already have {REMIND_MAX_PER_NICK} reminders. .in list / .in cancel <id>")
+                return
+            rid = max((r["id"] for r in reminders), default=0) + 1
+            reminders.append({"id": rid, "network": self.config["server"], "channel": channel,
+                              "nick": nick, "msg": text, "set": time.time(), "due": due})
+            save_reminders(reminders)
+
+        when = datetime.fromtimestamp(due).strftime("%a %b %d %H:%M")
+        self.send_msg(channel, f"{nick}: OK, I'll remind you in {format_duration(secs)} ({when}). [#{rid}]")
+
+    def _reminder_loop(self):
+        """Background thread: deliver due reminders once the bot is in the channel."""
+        while not self.shutdown_event.wait(5):
+            if not self.running:
+                return
+            if not self.connected or not self.channels:
+                continue
+            now = time.time()
+            with _remind_lock:
+                due = [r for r in reminders
+                       if r["due"] <= now and r["network"] == self.config["server"]
+                       and r["channel"].lower() in self.channels]
+                if not due:
+                    continue
+                for r in due:
+                    reminders.remove(r)
+                save_reminders(reminders)
+            for r in sorted(due, key=lambda r: r["due"]):
+                late = now - r["due"]
+                note = f" (late by {format_duration(late)}, I was offline)" if late > 120 else ""
+                self.send_msg(r["channel"], f"{r['nick']}: Reminder: {r['msg']} "
+                                            f"(set {format_duration(now - r['set'])} ago){note}")
+
     # ----------------------------------------------------------
     # COMMAND DISPATCH
     # ----------------------------------------------------------
@@ -1017,6 +1157,7 @@ class Prime1Bot:
         ".yt":           (handle_yt,         "args"),
         ".gpt":          (handle_gpt,        "args"),
         ".tell":         (handle_tell,       "args"),
+        ".in":           (handle_in,         "args"),
         "!wine":         (handle_wine,        "args"),
     }
 
