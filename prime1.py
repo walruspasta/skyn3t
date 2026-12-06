@@ -34,6 +34,10 @@ logging.basicConfig(
         logging.StreamHandler()
     ]
 )
+# Console (journald) at INFO; file log keeps DEBUG (PING/PONG etc.)
+for _h in logging.getLogger().handlers:
+    if type(_h) is logging.StreamHandler:
+        _h.setLevel(logging.INFO)
 
 # ============================================================
 # ENVIRONMENT / CONFIGURATION
@@ -667,10 +671,10 @@ class Prime1Bot:
             return None
         url = (
             "https://www.googleapis.com/youtube/v3/videos"
-            f"?part=snippet&id={urllib.parse.quote(video_id)}&key={key}"
+            f"?part=snippet&id={urllib.parse.quote(video_id)}"
         )
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Prime1-IRC-Bot/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Prime1-IRC-Bot/1.0", "x-goog-api-key": key})
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode())
             items = data.get("items", [])
@@ -690,10 +694,10 @@ class Prime1Bot:
             return None
         url = (
             "https://www.googleapis.com/youtube/v3/search"
-            f"?part=snippet&q={urllib.parse.quote(query)}&type=video&maxResults=1&key={key}"
+            f"?part=snippet&q={urllib.parse.quote(query)}&type=video&maxResults=1"
         )
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Prime1-IRC-Bot/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Prime1-IRC-Bot/1.0", "x-goog-api-key": key})
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode())
             items = data.get("items", [])
@@ -858,9 +862,16 @@ class Prime1Bot:
             "!chuck, !bofh, !confucius, !dumblaws, !emo, !drunkbot, !weed, !condom, "
             "!roulette, !rd20, !search <term>, !timebomb <nick>, !cutwire <color>, "
             "!rcupcake, !cupcake <nick>, !pickpocket <nick>, !rpickpocket, !yomama <nick>, !ryomama, "
-            "!fatality <nick>, !rfatality, !tests, .yt <search>, .gpt <question>, !wine [nick], !slap [nick/random]"
+            "!fatality <nick>, !rfatality, !tests, .yt <search>, .gpt <question>, !wine [nick], !slap [nick/random], !frog [nick]"
         )
-        self.send_notice(nick, f"Prime1's commands: {commands}")
+        # IRC lines max 512 bytes incl. prefix - send in chunks
+        line = "Prime1's commands:"
+        for item in commands.split(", "):
+            if len(line) + len(item) + 2 > 350:
+                self.send_notice(nick, line.rstrip(","))
+                line = ""
+            line += (" " if line else "") + item + ","
+        self.send_notice(nick, line.rstrip(","))
         self.send_notice(nick, "Keyword triggers: prime1, hey right nut, hey left nut, stupid bot, stfu, who's your daddy, slap, and more. Just talk, I'm listening.")
 
     def handle_tests(self, channel, nick, args):
